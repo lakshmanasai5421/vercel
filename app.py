@@ -2,31 +2,25 @@ import os
 import joblib
 import numpy as np
 import pandas as pd
-import pymysql
 import torch
+import gradio as gr
 from transformers import AutoTokenizer, AutoModel
-from flask import Flask, render_template, request, redirect, url_for, flash
 from nltk.tokenize import word_tokenize
 from nltk.corpus import stopwords
 from nltk.stem import WordNetLemmatizer
 from sklearn.preprocessing import LabelEncoder
 import nltk
 
-nltk.download('punkt', quiet=True)
-nltk.download('stopwords', quiet=True)
-nltk.download('wordnet', quiet=True)
-
-app = Flask(__name__)
-app.secret_key = "key"
+nltk.download('punkt')
+nltk.download('stopwords')
+nltk.download('wordnet')
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 MODEL_DIR = "model"
-DATASET_DIR = "Dataset"
 
-os.makedirs(MODEL_DIR, exist_ok=True)
-os.makedirs(DATASET_DIR, exist_ok=True)
+# ---------------- PREPROCESS ----------------
 
-
-def preprocess_data(df, save_path=None, target_cols=None):
+def preprocess_data(df):
     lemmatizer = WordNetLemmatizer()
     stop_words = set(stopwords.words('english'))
 
@@ -36,127 +30,101 @@ def preprocess_data(df, save_path=None, target_cols=None):
         tokens = [lemmatizer.lemmatize(t) for t in tokens if t.isalnum() and t not in stop_words]
         return ' '.join(tokens)
 
-    if target_cols:
-        df = df.drop(columns=[col for col in target_cols if col in df.columns], errors='ignore')
-
     text_columns = df.select_dtypes(include='object').columns
-
     for col in text_columns:
         df[f'processed_{col}'] = df[col].apply(clean_text)
 
-    processed_text_cols = [col for col in df.columns if col.startswith('processed_')]
+    processed_text_cols = [c for c in df.columns if c.startswith('processed_')]
     X_text = df[processed_text_cols].astype(str).agg(' '.join, axis=1)
 
-    if save_path:
-        df.to_csv(save_path, index=False)
+    return X_text.tolist()
 
-    return X_text.tolist(), {}
+# ---------------- ELECTRA ----------------
 
+tokenizer = AutoTokenizer.from_pretrained("google/electra-base-discriminator")
+model = AutoModel.from_pretrained("google/electra-base-discriminator")
+model.eval()
 
-def electra_feature_extraction(texts, model_name='google/electra-base-discriminator', batch_size=16):
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModel.from_pretrained(model_name)
-    model.eval()
-
+def electra_feature_extraction(texts, batch_size=8):
     all_embeddings = []
 
     for i in range(0, len(texts), batch_size):
-        batch_texts = texts[i:i + batch_size]
-        encoded_input = tokenizer(batch_texts, padding=True, truncation=True, return_tensors='pt')
-
+        batch = texts[i:i + batch_size]
+        enc = tokenizer(batch, padding=True, truncation=True, return_tensors='pt')
         with torch.no_grad():
-            model_output = model(**encoded_input)
+            out = model(**enc)
 
-        token_embeddings = model_output.last_hidden_state
-        attention_mask = encoded_input['attention_mask']
-        input_mask_expanded = attention_mask.unsqueeze(-1).expand(token_embeddings.size()).float()
+        tok = out.last_hidden_state
+        mask = enc['attention_mask']
+        mask_exp = mask.unsqueeze(-1).expand(tok.size()).float()
 
-        sum_embeddings = torch.sum(token_embeddings * input_mask_expanded, dim=1)
-        sum_mask = input_mask_expanded.sum(dim=1)
+        sum_emb = torch.sum(tok * mask_exp, dim=1)
+        sum_mask = mask_exp.sum(dim=1)
+        emb = sum_emb / sum_mask
 
-        embeddings = sum_embeddings / sum_mask
-        all_embeddings.append(embeddings.cpu().numpy())
+        all_embeddings.append(emb.cpu().numpy())
 
     return np.vstack(all_embeddings)
 
+# ---------------- LOAD MODELS ----------------
 
 title_model_path = os.path.join(MODEL_DIR, "ELECTRA_word_embeddings_title_ETC_model.pkl")
 rating_model_path = os.path.join(MODEL_DIR, "ELECTRA_word_embeddings_rating_ETC_model.pkl")
 
-if os.path.exists(title_model_path) and os.path.exists(rating_model_path):
-    final_model = {
-        "title_ETC": joblib.load(title_model_path),
-        "rating_ETC": joblib.load(rating_model_path)
-    }
-else:
-    raise FileNotFoundError("Model files not found in model folder.")
-
+final_model = {
+    "title_ETC": joblib.load(title_model_path),
+    "rating_ETC": joblib.load(rating_model_path)
+}
 
 labels1 = [
     'Awesome', 'Bad quality', 'Best in the market!', 'Brilliant', 'Classy product',
     'Decent product', 'Delightful', 'Does the job', 'Excellent', 'Fabulous!', 'Fair', 'Good',
     'Good choice', 'Good quality product', 'Great product', 'Highly recommended', 'Just okay',
     'Just wow!', 'Mind-blowing purchase', 'Must buy!', 'Nice', 'Nice product', 'Perfect product!',
-    'Pretty good', 'Really Nice', 'Simply awesome', "Simply awesome. Go for it. it's an iPhone after all.",
+    'Pretty good', 'Really Nice', 'Simply awesome',
+    "Simply awesome. Go for it. it's an iPhone after all.",
     'Super!', 'Terrific', 'Terrific purchase', 'Value-for-money', 'Very Good', 'Wonderful',
     'Worth every penny', 'Worth the money'
 ]
 
 labels2 = [3.0, 4.0, 5.0]
 
-le_title = LabelEncoder()
-le_title.fit(labels1)
+le_title = LabelEncoder().fit(labels1)
+le_rating = LabelEncoder().fit([str(x) for x in labels2])
 
-le_rating = LabelEncoder()
-le_rating.fit([str(x) for x in labels2])
+label_encoders = {"title": le_title, "rating": le_rating}
 
-label_encoders_original = {
-    'title': le_title,
-    'rating': le_rating
-}
+# ---------------- PREDICT ----------------
 
+def predict_csv(file):
+    df = pd.read_csv(file.name)
 
-@app.route("/", methods=["GET", "POST"])
-def predict():
-    if request.method == "POST":
-        file = request.files.get("file")
+    X = preprocess_data(df)
+    feats = electra_feature_extraction(X)
 
-        if not file or not file.filename.endswith(".csv"):
-            flash("Please upload a valid CSV file.", "danger")
-            return redirect(url_for("predict"))
+    df_out = df.copy()
 
-        test_path = os.path.join(DATASET_DIR, "uploaded_test.csv")
-        file.save(test_path)
+    for target in ['title', 'rating']:
+        preds = final_model[f"{target}_ETC"].predict(feats)
+        df_out[f"Predicted_{target}"] = label_encoders[target].inverse_transform(preds)
 
-        df_test1 = pd.read_csv(test_path)
-        X_text, _ = preprocess_data(df_test1, target_cols=["title", "rating"])
-        features_test = electra_feature_extraction(X_text)
+    out_path = "predicted_output.csv"
+    df_out.to_csv(out_path, index=False)
 
-        df_result = df_test1.copy()
+    return out_path, df_out.head()
 
-        for target in ['title', 'rating']:
-            model_key = f"{target}_ETC"
-            y_pred = final_model[model_key].predict(features_test)
+# ---------------- UI ----------------
 
-            le = label_encoders_original[target]
-            mapped_labels = le.inverse_transform(y_pred)
+with gr.Blocks() as demo:
+    gr.Markdown("## ELECTRA Product Review Prediction")
+    gr.Markdown("Upload CSV to predict Title and Rating")
 
-            df_result[f"Predicted_{target}"] = mapped_labels
+    file_in = gr.File(label="Upload CSV File")
+    btn = gr.Button("Predict")
 
-        output_save_path = os.path.join(DATASET_DIR, "predicted_output.csv")
-        df_result.to_csv(output_save_path, index=False)
+    file_out = gr.File(label="Download Predictions")
+    table = gr.Dataframe(label="Preview")
 
-        tables = [
-            df_result.to_html(
-                classes='table table-bordered table-striped table-hover',
-                index=False
-            )
-        ]
+    btn.click(fn=predict_csv, inputs=file_in, outputs=[file_out, table])
 
-        return render_template("predict.html", tables=tables)
-
-    return render_template("predict.html", tables=None)
-
-
-if __name__ == "__main__":
-    app.run(debug=True)
+demo.launch()
