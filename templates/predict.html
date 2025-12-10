@@ -1,0 +1,115 @@
+{% block content %}
+
+<style>
+    body {
+        background: #f4f6f9;
+        font-family: "Roboto", sans-serif;
+    }
+
+    .page-container {
+        max-width: 900px;
+        margin: 40px auto;
+        padding: 20px;
+    }
+
+    .main-card {
+        background: #ffffff;
+        padding: 30px;
+        border-radius: 10px;
+        border: 1px solid #e0e0e0;
+    }
+
+    h3 {
+        font-weight: 600;
+        color: #333;
+        margin-bottom: 25px;
+    }
+
+    label {
+        font-size: 1rem;
+        color: #444;
+        margin-bottom: 6px;
+        display: block;
+    }
+
+    .form-control {
+        border-radius: 6px;
+        height: 45px;
+    }
+
+    .btn-primary {
+        background: #0066cc;
+        border: none;
+        padding: 10px 20px;
+        font-size: 1rem;
+        border-radius: 6px;
+        font-weight: 500;
+        transition: 0.2s;
+    }
+
+    .btn-primary:hover {
+        background: #004f9e;
+    }
+
+    .section-title {
+        font-size: 1.2rem;
+        font-weight: 600;
+        margin-top: 35px;
+        color: #444;
+        padding-bottom: 8px;
+        border-bottom: 2px solid #0066cc;
+        display: inline-block;
+    }
+
+    .table-responsive {
+        margin-top: 20px;
+        border: 1px solid #ddd;
+        background: white;
+        border-radius: 8px;
+        padding: 10px;
+    }
+
+    table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.95rem;
+    }
+
+    table th {
+        background: #f1f1f1;
+        padding: 10px;
+        text-align: left;
+        border-bottom: 1px solid #ddd;
+    }
+
+    table td {
+        padding: 10px;
+        border-bottom: 1px solid #eee;
+    }
+</style>
+
+<div class="page-container">
+    <div class="main-card">
+
+        <h3>Decoding Customer Emotions: NLP-Based iPhone 14 Review Analysis</h3>
+
+        <form method="POST" action="{{ url_for('predict') }}" enctype="multipart/form-data">
+            <label>Upload your test CSV file:</label>
+            <input type="file" name="file" accept=".csv" class="form-control mb-3" required>
+            <button class="btn btn-primary">Upload & Predict</button>
+        </form>
+
+        {% if tables %}
+            <div class="section-title">Prediction Results</div>
+
+            <div class="table-responsive">
+                {% for table in tables %}
+                    {{ table|safe }}
+                {% endfor %}
+            </div>
+        {% endif %}
+
+    </div>
+</div>
+
+{% endblock %}
